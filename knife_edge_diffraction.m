@@ -1,26 +1,38 @@
-% Single Knife Edge Diffraction Simulation
+% Single Knife Edge Diffraction Simulation over Terrain
 % Frequency: 970 MHz
 % Tx Height: 52 m
 % Rx Height: 2.4 m
+% Uses Exact Fresnel Integrals and Effective Earth Radius (k=4/3)
 
 clear; clc; close all;
 
 % --- Parameters ---
 f_MHz = 970;
-f = f_MHz * 1e6;       % Frequency in Hz
+f_Hz = f_MHz * 1e6;    % Frequency in Hz
 c = 3e8;               % Speed of light (m/s)
-lambda = c / f;        % Wavelength (m)
+lambda = c / f_Hz;     % Wavelength (m)
 
 h_tx_agl = 52.0;       % Transmitter height above ground (m)
 h_rx_agl = 2.4;        % Receiver height above ground (m)
 
 max_dist = 10000;      % Simulation distance (m)
-step_dist = 100;       % Step size for receiver position (m)
+step_dist = 50;        % Step size for receiver position (m)
+
+R_earth = 6371e3;      % Earth Radius (m)
+k_factor = 4/3;        % Standard atmosphere refraction
+Re = k_factor * R_earth; % Effective Earth Radius
 
 % --- Terrain Definition ---
-% We create a Gaussian hill to act as the obstacle
-% Hill centered at 5 km (5000 m), height 100 m, width param 500 m
-get_terrain_height = @(x) 100.0 * exp(-((x - 5000).^2) / (2 * 500^2));
+% Gaussian hill centered at 5 km (5000 m), height 100 m, width param 500 m
+get_terrain_height_flat = @(x) 100.0 * exp(-((x - 5000).^2) / (2 * 500^2));
+
+% --- Fresnel Integral Function ---
+% Computes diffraction loss J(v) using exact Fresnel integrals
+% J(v) = -20 * log10( |F(v)| )
+% F(v) = (1+j)/2 * integral(exp(-j*pi*t^2/2), v, inf)
+calc_diffraction_loss = @(v) -20 * log10(abs( ...
+    ((1 + 1i) / 2) * integral(@(t) exp(-1i * pi * t.^2 / 2), v, Inf) ...
+    ));
 
 % --- Simulation ---
 rx_distances = 100:step_dist:max_dist;
@@ -28,70 +40,81 @@ path_losses = zeros(size(rx_distances));
 diffraction_losses = zeros(size(rx_distances));
 fspl_losses = zeros(size(rx_distances));
 
+% Transmitter is at x = 0
 tx_x = 0;
-tx_y_terrain = get_terrain_height(tx_x);
-tx_y = tx_y_terrain + h_tx_agl;
+% Terrain height at Tx location (flat earth coordinates)
+tx_y_terrain_flat = get_terrain_height_flat(tx_x);
+
+disp('Starting simulation...');
 
 for i = 1:length(rx_distances)
     d = rx_distances(i);
 
     rx_x = d;
-    rx_y_terrain = get_terrain_height(rx_x);
-    rx_y = rx_y_terrain + h_rx_agl;
 
-    % 1. Free Space Path Loss (FSPL)
-    dist_3d = sqrt((rx_x - tx_x)^2 + (rx_y - tx_y)^2);
-    L_fs = 32.44 + 20 * log10(dist_3d / 1000.0) + 20 * log10(f_MHz);
-
-    % 2. Knife Edge Diffraction Loss
-    % We need to find the point with maximum diffraction parameter v (nu)
-
-    % Check terrain points between Tx and Rx
-    num_check_points = ceil(d / 10); % Check every ~10m
-    if num_check_points < 2
-        num_check_points = 2;
-    end
+    % Check terrain points between Tx and Rx to find the dominant obstacle
+    % We need enough resolution to find the peak
+    num_check_points = 1000;
     x_check = linspace(tx_x, rx_x, num_check_points);
 
-    % Exclude endpoints to avoid division by zero or checking Tx/Rx themselves
-    if length(x_check) > 2
-        x_check = x_check(2:end-1);
+    % Terrain height (flat)
+    y_flat = get_terrain_height_flat(x_check);
 
-        y_terrain_check = get_terrain_height(x_check);
+    % Earth Bulge for this specific link (0 to d)
+    % Parabolic approximation: h = x*(d-x)/(2*Re)
+    y_bulge = (x_check .* (d - x_check)) / (2 * Re);
 
-        % Line of Sight (LOS) calculation
-        % y - y1 = m * (x - x1)
-        slope = (rx_y - tx_y) / (rx_x - tx_x);
-        y_los_check = tx_y + slope .* (x_check - tx_x);
+    % Effective Terrain Height
+    y_eff = y_flat + y_bulge;
 
-        % Calculate height h of obstacle above LOS
-        % h is positive if the obstacle blocks the LOS
-        h_vec = y_terrain_check - y_los_check;
+    % Tx and Rx positions in this effective geometry
+    % Tx is at x=0. y_bulge(0)=0. y_eff(0) = y_flat(0).
+    % So Tx effective y = y_flat(0) + h_tx_agl
+    tx_y_eff = y_flat(1) + h_tx_agl;
 
-        % Distances from obstacle to Tx (d1) and Rx (d2)
-        % Using horizontal distance approximation which is standard for these ratios
-        d1_vec = x_check - tx_x;
-        d2_vec = rx_x - x_check;
+    % Rx is at x=d. y_bulge(d)=0. y_eff(d) = y_flat(d).
+    rx_y_eff = y_flat(end) + h_rx_agl;
 
-        % Calculate Fresnel-Kirchhoff diffraction parameter v (nu)
-        % v = h * sqrt( (2/lambda) * (1/d1 + 1/d2) )
-        nu_vec = h_vec .* sqrt((2/lambda) .* ((1./d1_vec) + (1./d2_vec)));
+    % Line of Sight (LOS) Equation
+    slope = (rx_y_eff - tx_y_eff) / (rx_x - tx_x);
+    y_los = tx_y_eff + slope .* (x_check - tx_x);
 
-        % Find the maximum nu (the dominant obstacle)
-        nu_max = max(nu_vec);
+    % Calculate Clearance h (vertical distance from LOS to obstacle)
+    % h is defined as positive if the obstacle is ABOVE the LOS (blocking)
+    % In many texts: h = y_obstacle - y_los
+    h_vec = y_eff - y_los;
 
-        % Calculate Diffraction Loss J(v)
-        % Approximation for single knife edge
-        if nu_max <= -0.78
-            L_d = 0;
-        else
-            v = nu_max;
-            % Lee's approximation
-            L_d = 6.9 + 20 * log10(sqrt((v - 0.1)^2 + 1) + v - 0.1);
-        end
+    % Find the dominant obstacle (maximum v)
+    % We need to compute v for all points and take the max
+    % v = h * sqrt( (2/lambda) * (1/d1 + 1/d2) )
+    % d1 = x, d2 = d - x
+    d1_vec = x_check;
+    d2_vec = d - x_check;
+
+    % Avoid division by zero at endpoints
+    valid_indices = (d1_vec > 1e-3) & (d2_vec > 1e-3);
+
+    if any(valid_indices)
+        h_valid = h_vec(valid_indices);
+        d1_valid = d1_vec(valid_indices);
+        d2_valid = d2_vec(valid_indices);
+
+        v_vec = h_valid .* sqrt( (2/lambda) .* ( (1./d1_valid) + (1./d2_valid) ) );
+
+        % The dominant knife edge is the one with the maximum v parameter
+        v_max = max(v_vec);
+
+        % Compute Diffraction Loss
+        L_d = calc_diffraction_loss(v_max);
     else
         L_d = 0;
     end
+
+    % Free Space Path Loss
+    % FSPL = 20*log10(d) + 20*log10(f) - 147.55
+    % Using straight line distance 3D
+    dist_3d = sqrt(d^2 + (rx_y_eff - tx_y_eff)^2);
+    L_fs = 20 * log10(dist_3d) + 20 * log10(f_Hz) - 147.55;
 
     path_losses(i) = L_fs + L_d;
     diffraction_losses(i) = L_d;
@@ -99,9 +122,9 @@ for i = 1:length(rx_distances)
 end
 
 % --- Plotting ---
-figure('Position', [100, 100, 1000, 800]);
+figure('Name', 'Knife Edge Diffraction Simulation', 'NumberTitle', 'off');
 
-% Subplot 1: Path Loss
+% 1. Path Loss vs Distance
 subplot(2, 1, 1);
 plot(rx_distances/1000, path_losses, 'b-', 'LineWidth', 2);
 hold on;
@@ -111,33 +134,33 @@ xlabel('Distance (km)');
 ylabel('Path Loss (dB)');
 title(['Path Loss vs Distance (f = ' num2str(f_MHz) ' MHz)']);
 legend('Total Path Loss', 'Free Space Path Loss', 'Location', 'best');
+xlim([0, max_dist/1000]);
 
-% Subplot 2: Terrain Profile with LOS
+% 2. Visualization of the link at max distance
 subplot(2, 1, 2);
-x_full = linspace(0, max_dist, 1000);
-y_terrain_full = get_terrain_height(x_full);
+d_plot = max_dist;
+x_plot = linspace(0, d_plot, 1000);
+y_flat_plot = get_terrain_height_flat(x_plot);
+y_bulge_plot = (x_plot .* (d_plot - x_plot)) / (2 * Re);
+y_eff_plot = y_flat_plot + y_bulge_plot;
 
-% Area plot for terrain
-area(x_full/1000, y_terrain_full, 'FaceColor', [0.7 0.9 0.7], 'EdgeColor', [0.2 0.5 0.2]);
-hold on;
+plot(x_plot/1000, y_eff_plot, 'g-', 'LineWidth', 1.5); hold on;
+plot(x_plot/1000, y_flat_plot, 'g--', 'LineWidth', 0.5); % Original terrain
+area(x_plot/1000, y_eff_plot, 'FaceColor', [0.8 0.9 0.8], 'EdgeColor', 'none');
 
-% Plot Tx
-plot(tx_x/1000, tx_y, 'b^', 'MarkerSize', 10, 'MarkerFaceColor', 'b');
-text(tx_x/1000, tx_y + 20, 'Tx', 'HorizontalAlignment', 'center');
+% Tx and Rx
+tx_y_plot = y_flat_plot(1) + h_tx_agl; % at x=0, bulge=0
+rx_y_plot = y_flat_plot(end) + h_rx_agl; % at x=d, bulge=0
 
-% Plot Rx at max distance for visualization
-rx_x_demo = max_dist;
-rx_y_demo = get_terrain_height(rx_x_demo) + h_rx_agl;
-plot(rx_x_demo/1000, rx_y_demo, 'rv', 'MarkerSize', 10, 'MarkerFaceColor', 'r');
-text(rx_x_demo/1000, rx_y_demo + 20, 'Rx', 'HorizontalAlignment', 'center');
-
-% Draw LOS
-line([tx_x/1000, rx_x_demo/1000], [tx_y, rx_y_demo], 'Color', 'r', 'LineStyle', '--');
+plot(0, tx_y_plot, 'b^', 'MarkerSize', 8, 'MarkerFaceColor', 'b');
+plot(d_plot/1000, rx_y_plot, 'rv', 'MarkerSize', 8, 'MarkerFaceColor', 'r');
+line([0, d_plot/1000], [tx_y_plot, rx_y_plot], 'Color', 'r', 'LineStyle', '--');
 
 grid on;
 xlabel('Distance (km)');
-ylabel('Height (m)');
-title('Terrain Profile and Setup');
-ylim([-10, max(y_terrain_full) + 100]);
+ylabel('Effective Height (m)');
+title(['Effective Terrain Profile (Curved Earth) at ' num2str(max_dist/1000) ' km']);
+legend('Effective Terrain', 'Flat Terrain', 'Earth Bulge', 'Tx', 'Rx', 'LOS');
+ylim([min(y_flat_plot)-50, max(y_eff_plot)+100]);
 
-disp('Simulation Complete.');
+disp('Done.');
