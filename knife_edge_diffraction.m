@@ -7,15 +7,19 @@ clear; clc; close all;
 
 % --- Parameters ---
 f_MHz = 970;
-f = f_MHz * 1e6;       % Frequency in Hz
-c = 3e8;               % Speed of light (m/s)
-lambda = c / f;        % Wavelength (m)
+f_Hz = f_MHz * 1e6;       % Frequency in Hz
+c = 3e8;                  % Speed of light (m/s)
+lambda_m = c / f_Hz;      % Wavelength (m)
 
-h_tx_agl = 52.0;       % Transmitter height above ground (m)
-h_rx_agl = 2.4;        % Receiver height above ground (m)
+h_tx_agl_m = 52.0;        % Transmitter height above ground (m)
+h_rx_agl_m = 2.4;         % Receiver height above ground (m)
 
-max_dist = 10000;      % Simulation distance (m)
-step_dist = 100;       % Step size for receiver position (m)
+k_factor = 4/3;           % Standard atmosphere refraction
+R_e_m = 6371000;          % Earth Radius (m)
+R_eff_m = k_factor * R_e_m; % Effective Earth Radius
+
+max_dist_m = 10000;       % Simulation distance (m)
+step_dist_m = 100;        % Step size for receiver position (m)
 
 % --- Terrain Definition ---
 % We create a Gaussian hill to act as the obstacle
@@ -23,79 +27,97 @@ step_dist = 100;       % Step size for receiver position (m)
 get_terrain_height = @(x) 100.0 * exp(-((x - 5000).^2) / (2 * 500^2));
 
 % --- Simulation ---
-rx_distances = 100:step_dist:max_dist;
-path_losses = zeros(size(rx_distances));
-diffraction_losses = zeros(size(rx_distances));
-fspl_losses = zeros(size(rx_distances));
+rx_distances_m = 100:step_dist_m:max_dist_m;
+path_losses_dB = zeros(size(rx_distances_m));
+diffraction_losses_dB = zeros(size(rx_distances_m));
+fspl_losses_dB = zeros(size(rx_distances_m));
 
-tx_x = 0;
-tx_y_terrain = get_terrain_height(tx_x);
-tx_y = tx_y_terrain + h_tx_agl;
+tx_x_m = 0;
+tx_y_terrain_m = get_terrain_height(tx_x_m);
+tx_y_abs_m = tx_y_terrain_m + h_tx_agl_m;
 
-for i = 1:length(rx_distances)
-    d = rx_distances(i);
+% Define Fresnel Integrals using MATLAB's integral function
+% C(x) = integral cos(pi*t^2/2) dt from 0 to x
+fresnelC = @(x) integral(@(t) cos(pi*t.^2/2), 0, x);
+% S(x) = integral sin(pi*t^2/2) dt from 0 to x
+fresnelS = @(x) integral(@(t) sin(pi*t.^2/2), 0, x);
 
-    rx_x = d;
-    rx_y_terrain = get_terrain_height(rx_x);
-    rx_y = rx_y_terrain + h_rx_agl;
+disp('Starting simulation...');
+
+for i = 1:length(rx_distances_m)
+    d_m = rx_distances_m(i);
+
+    rx_x_m = d_m;
+    rx_y_terrain_m = get_terrain_height(rx_x_m);
+    rx_y_abs_m = rx_y_terrain_m + h_rx_agl_m;
 
     % 1. Free Space Path Loss (FSPL)
-    dist_3d = sqrt((rx_x - tx_x)^2 + (rx_y - tx_y)^2);
-    L_fs = 32.44 + 20 * log10(dist_3d / 1000.0) + 20 * log10(f_MHz);
+    dist_3d_m = sqrt((rx_x_m - tx_x_m)^2 + (rx_y_abs_m - tx_y_abs_m)^2);
+    L_fs_dB = 32.44 + 20 * log10(dist_3d_m / 1000.0) + 20 * log10(f_MHz);
 
     % 2. Knife Edge Diffraction Loss
-    % We need to find the point with maximum diffraction parameter v (nu)
 
     % Check terrain points between Tx and Rx
-    num_check_points = ceil(d / 10); % Check every ~10m
+    num_check_points = ceil(d_m / 10); % Check every ~10m
     if num_check_points < 2
         num_check_points = 2;
     end
-    x_check = linspace(tx_x, rx_x, num_check_points);
+    x_check_m = linspace(tx_x_m, rx_x_m, num_check_points);
 
     % Exclude endpoints to avoid division by zero or checking Tx/Rx themselves
-    if length(x_check) > 2
-        x_check = x_check(2:end-1);
+    if length(x_check_m) > 2
+        x_check_m = x_check_m(2:end-1);
+        y_terrain_check_m = get_terrain_height(x_check_m);
 
-        y_terrain_check = get_terrain_height(x_check);
+        % Calculate Earth Bulge for effective earth model
+        % d1 = distance from Tx (horizontal approx)
+        d1_m = x_check_m - tx_x_m;
+        % d2 = distance to Rx (horizontal approx)
+        d2_m = rx_x_m - x_check_m;
 
-        % Line of Sight (LOS) calculation
-        % y - y1 = m * (x - x1)
-        slope = (rx_y - tx_y) / (rx_x - tx_x);
-        y_los_check = tx_y + slope .* (x_check - tx_x);
+        h_bulge_m = (d1_m .* d2_m) / (2 * R_eff_m);
+
+        % Effective Terrain Height (Terrain + Bulge)
+        y_effective_m = y_terrain_check_m + h_bulge_m;
+
+        % Line of Sight (LOS) Line (straight line on effective earth model)
+        % Connects Tx and Rx
+        slope = (rx_y_abs_m - tx_y_abs_m) / (rx_x_m - tx_x_m);
+        y_los_check_m = tx_y_abs_m + slope .* (x_check_m - tx_x_m);
 
         % Calculate height h of obstacle above LOS
         % h is positive if the obstacle blocks the LOS
-        h_vec = y_terrain_check - y_los_check;
-
-        % Distances from obstacle to Tx (d1) and Rx (d2)
-        % Using horizontal distance approximation which is standard for these ratios
-        d1_vec = x_check - tx_x;
-        d2_vec = rx_x - x_check;
+        h_vec_m = y_effective_m - y_los_check_m;
 
         % Calculate Fresnel-Kirchhoff diffraction parameter v (nu)
         % v = h * sqrt( (2/lambda) * (1/d1 + 1/d2) )
-        nu_vec = h_vec .* sqrt((2/lambda) .* ((1./d1_vec) + (1./d2_vec)));
+        nu_vec = h_vec_m .* sqrt((2/lambda_m) .* ((1./d1_m) + (1./d2_m)));
 
         % Find the maximum nu (the dominant obstacle)
         nu_max = max(nu_vec);
 
-        % Calculate Diffraction Loss J(v)
-        % Approximation for single knife edge
-        if nu_max <= -0.78
-            L_d = 0;
-        else
-            v = nu_max;
-            % Lee's approximation
-            L_d = 6.9 + 20 * log10(sqrt((v - 0.1)^2 + 1) + v - 0.1);
-        end
+        % Calculate Diffraction Loss using Fresnel Integrals
+        C_val = fresnelC(nu_max);
+        S_val = fresnelS(nu_max);
+
+        % Complex field strength relative to free space E/E0
+        % E/E0 = ((1+j)/2) * [ (0.5 - C) - j*(0.5 - S) ]
+        real_part = 0.5 - C_val;
+        imag_part = 0.5 - S_val;
+
+        E_rel = ((1 + 1i) / 2) * (real_part - 1i * imag_part);
+
+        % Loss in dB is -20 * log10(|E/E0|)
+        % Note: If field is stronger (constructive interference), loss is negative (gain).
+        L_d_dB = -20 * log10(abs(E_rel));
+
     else
-        L_d = 0;
+        L_d_dB = 0;
     end
 
-    path_losses(i) = L_fs + L_d;
-    diffraction_losses(i) = L_d;
-    fspl_losses(i) = L_fs;
+    path_losses_dB(i) = L_fs_dB + L_d_dB;
+    diffraction_losses_dB(i) = L_d_dB;
+    fspl_losses_dB(i) = L_fs_dB;
 end
 
 % --- Plotting ---
@@ -103,9 +125,9 @@ figure('Position', [100, 100, 1000, 800]);
 
 % Subplot 1: Path Loss
 subplot(2, 1, 1);
-plot(rx_distances/1000, path_losses, 'b-', 'LineWidth', 2);
+plot(rx_distances_m/1000, path_losses_dB, 'b-', 'LineWidth', 2);
 hold on;
-plot(rx_distances/1000, fspl_losses, 'k--', 'LineWidth', 1.5);
+plot(rx_distances_m/1000, fspl_losses_dB, 'k--', 'LineWidth', 1.5);
 grid on;
 xlabel('Distance (km)');
 ylabel('Path Loss (dB)');
@@ -114,30 +136,40 @@ legend('Total Path Loss', 'Free Space Path Loss', 'Location', 'best');
 
 % Subplot 2: Terrain Profile with LOS
 subplot(2, 1, 2);
-x_full = linspace(0, max_dist, 1000);
-y_terrain_full = get_terrain_height(x_full);
+% For the demo, show the longest path geometry
+x_full_m = linspace(0, max_dist_m, 1000);
+y_terrain_full_m = get_terrain_height(x_full_m);
 
-% Area plot for terrain
-area(x_full/1000, y_terrain_full, 'FaceColor', [0.7 0.9 0.7], 'EdgeColor', [0.2 0.5 0.2]);
+% Calculate Effective Terrain for the full path (Tx at 0, Rx at max_dist)
+d1_full = x_full_m;
+d2_full = max_dist_m - x_full_m;
+h_bulge_full = (d1_full .* d2_full) / (2 * R_eff_m);
+y_effective_full = y_terrain_full_m + h_bulge_full;
+
+% Area plot for physical terrain
+area(x_full_m/1000, y_terrain_full_m, 'FaceColor', [0.7 0.9 0.7], 'EdgeColor', [0.2 0.5 0.2], 'DisplayName', 'Physical Terrain');
 hold on;
 
+% Plot Effective Terrain
+plot(x_full_m/1000, y_effective_full, 'm--', 'LineWidth', 1.5, 'DisplayName', 'Effective Terrain (k=4/3)');
+
 % Plot Tx
-plot(tx_x/1000, tx_y, 'b^', 'MarkerSize', 10, 'MarkerFaceColor', 'b');
-text(tx_x/1000, tx_y + 20, 'Tx', 'HorizontalAlignment', 'center');
+plot(tx_x_m/1000, tx_y_abs_m, 'b^', 'MarkerSize', 10, 'MarkerFaceColor', 'b', 'DisplayName', 'Tx');
 
 % Plot Rx at max distance for visualization
-rx_x_demo = max_dist;
-rx_y_demo = get_terrain_height(rx_x_demo) + h_rx_agl;
-plot(rx_x_demo/1000, rx_y_demo, 'rv', 'MarkerSize', 10, 'MarkerFaceColor', 'r');
-text(rx_x_demo/1000, rx_y_demo + 20, 'Rx', 'HorizontalAlignment', 'center');
+rx_x_demo_m = max_dist_m;
+rx_y_demo_terrain = get_terrain_height(rx_x_demo_m);
+rx_y_demo_abs = rx_y_demo_terrain + h_rx_agl_m;
+plot(rx_x_demo_m/1000, rx_y_demo_abs, 'rv', 'MarkerSize', 10, 'MarkerFaceColor', 'r', 'DisplayName', 'Rx');
 
-% Draw LOS
-line([tx_x/1000, rx_x_demo/1000], [tx_y, rx_y_demo], 'Color', 'r', 'LineStyle', '--');
+% Draw LOS (straight line in effective earth model)
+line([tx_x_m/1000, rx_x_demo_m/1000], [tx_y_abs_m, rx_y_demo_abs], 'Color', 'r', 'LineStyle', '--', 'DisplayName', 'LOS');
 
 grid on;
 xlabel('Distance (km)');
 ylabel('Height (m)');
-title('Terrain Profile and Setup');
-ylim([-10, max(y_terrain_full) + 100]);
+title('Terrain Profile and Setup (Effective Earth Model)');
+ylim([-10, max(y_effective_full) + 100]);
+legend('Location', 'best');
 
 disp('Simulation Complete.');
